@@ -29,6 +29,19 @@
 #include "dsp/rx_fft.h"
 #include <algorithm>
 
+namespace
+{
+unsigned int clamp_complex_fft_size(unsigned int fftsize)
+{
+    return std::max(1U, std::min(fftsize, (unsigned int)MAX_FFT_SIZE));
+}
+
+unsigned int clamp_audio_fft_size(unsigned int fftsize)
+{
+    return std::max(1U, std::min(fftsize, (unsigned int)AUDIO_BUFFER_SIZE));
+}
+}
+
 
 rx_fft_c_sptr make_rx_fft_c (unsigned int fftsize, double quad_rate,
                              int wintype, bool normalize_energy)
@@ -47,7 +60,7 @@ rx_fft_c::rx_fft_c(unsigned int fftsize, double quad_rate, int wintype, bool nor
     : gr::sync_block ("rx_fft_c",
           gr::io_signature::make(1, 1, sizeof(gr_complex)),
           gr::io_signature::make(0, 0, 0)),
-      d_fftsize(fftsize),
+      d_fftsize(clamp_complex_fft_size(fftsize)),
       d_startup_samples(0),
       d_quadrate(quad_rate),
       d_wintype(-1),
@@ -74,8 +87,6 @@ rx_fft_c::rx_fft_c(unsigned int fftsize, double quad_rate, int wintype, bool nor
 
     /* create FFT window */
     set_window_type(wintype, normalize_energy);
-
-    d_lasttime = std::chrono::steady_clock::now();
 }
 
 rx_fft_c::~rx_fft_c()
@@ -121,21 +132,24 @@ int rx_fft_c::work(int noutput_items,
 
 /*! \brief Get FFT data.
  *  \param fftPoints Buffer to copy FFT data
- *  \param fftSize Current FFT size (output).
+ *
+ * The reader is advanced by the exact number of samples that have arrived
+ * since the previous FFT. This keeps the FFT window locked to the sample
+ * stream instead of a jittery wall clock. If no new samples are available,
+ * return without repeating the previous transform.
  */
 int rx_fft_c::get_fft_data(float* fftPoints)
 {
-    std::chrono::time_point<std::chrono::steady_clock> now = std::chrono::steady_clock::now();
-    std::chrono::duration<double> diff = now - d_lasttime;
-    diff = std::min(diff, std::chrono::duration<double>(d_writer->bufsize() / d_quadrate));
-    d_lasttime = now;
-
     {
         std::lock_guard<std::mutex> lock(d_in_mutex);
 
-        d_reader->update_read_pointer(std::min((int)(diff.count() * d_quadrate * 1.001), d_reader->items_available() - MAX_FFT_SIZE));
+        const int advance = (int)d_reader->items_available() - MAX_FFT_SIZE;
+        if (advance <= 0)
+            return -1;
 
-        if (d_startup_samples < d_reader->items_available() - (MAX_FFT_SIZE - d_fftsize))
+        d_reader->update_read_pointer(advance);
+
+        if (d_startup_samples < d_fftsize)
             return -1;
 
         apply_window(d_fftsize);
@@ -181,6 +195,8 @@ void rx_fft_c::apply_window(unsigned int size)
 /*! \brief Set new FFT size. */
 void rx_fft_c::set_fft_size(unsigned int fftsize)
 {
+    fftsize = clamp_complex_fft_size(fftsize);
+
     if (fftsize != d_fftsize)
     {
         d_fftsize = fftsize;
@@ -258,7 +274,7 @@ rx_fft_f::rx_fft_f(unsigned int fftsize, double audio_rate,
     : gr::sync_block ("rx_fft_f",
           gr::io_signature::make(1, 1, sizeof(float)),
           gr::io_signature::make(0, 0, 0)),
-      d_fftsize(fftsize),
+      d_fftsize(clamp_audio_fft_size(fftsize)),
       d_startup_samples(0),
       d_audiorate(audio_rate),
       d_wintype(-1),
@@ -280,13 +296,11 @@ rx_fft_f::rx_fft_f(unsigned int fftsize, double audio_rate,
 #endif
     d_reader = gr::buffer_add_reader(d_writer, 0);
 
-    memset(d_writer->write_pointer(), 0, sizeof(gr_complex) * d_fftsize);
+    memset(d_writer->write_pointer(), 0, sizeof(float) * d_fftsize);
     d_writer->update_write_pointer(d_fftsize);
 
     /* create FFT window */
-    set_window_type(wintype, d_normalize_energy);
-
-    d_lasttime = std::chrono::steady_clock::now();
+    set_window_type(wintype, normalize_energy);
 }
 
 rx_fft_f::~rx_fft_f()
@@ -332,39 +346,38 @@ int rx_fft_f::work(int noutput_items,
 
 /*! \brief Get FFT data.
  *  \param fftPoints Buffer to copy FFT data
- *  \param fftSize Current FFT size (output).
+ *
+ * Advance to the newest complete audio window using sample availability, not
+ * elapsed wall time. Do not execute a duplicate FFT when no new samples have
+ * arrived.
  */
 int rx_fft_f::get_fft_data(float* fftPoints)
 {
-    std::chrono::time_point<std::chrono::steady_clock> now = std::chrono::steady_clock::now();
-    std::chrono::duration<double> diff = now - d_lasttime;
-    diff = std::min(diff, std::chrono::duration<double>(d_writer->bufsize() / d_audiorate));
-    d_lasttime = now;
-
-    /* perform FFT */
     {
-        {
-            std::lock_guard<std::mutex> lock(d_in_mutex);
+        std::lock_guard<std::mutex> lock(d_in_mutex);
 
-            d_reader->update_read_pointer(std::min((unsigned int)(diff.count() * d_audiorate * 1.001), d_reader->items_available() - d_fftsize));
+        const int advance = (int)d_reader->items_available() - (int)d_fftsize;
+        if (advance <= 0)
+            return -1;
 
-            if ((int)d_startup_samples < d_reader->items_available())
-                return -1;
+        d_reader->update_read_pointer(advance);
 
-            apply_window(d_fftsize);
-        }
+        if (d_startup_samples < d_fftsize)
+            return -1;
 
-        /* compute FFT */
-        d_fft->execute();
-
-        const std::complex<float> *fftOut = d_fft->get_outbuf();
-
-        // Shifted mag^2(FFT)
-        for (unsigned int i = 0; i < d_fftsize/2; ++i)
-            fftPoints[i] = static_cast<float>(std::norm(fftOut[i + d_fftsize/2]));
-        for (unsigned int i = d_fftsize/2; i < d_fftsize; ++i)
-            fftPoints[i] = static_cast<float>(std::norm(fftOut[i - d_fftsize/2]));
+        apply_window(d_fftsize);
     }
+
+    /* compute FFT */
+    d_fft->execute();
+
+    const std::complex<float> *fftOut = d_fft->get_outbuf();
+
+    // Shifted mag^2(FFT)
+    for (unsigned int i = 0; i < d_fftsize/2; ++i)
+        fftPoints[i] = static_cast<float>(std::norm(fftOut[i + d_fftsize/2]));
+    for (unsigned int i = d_fftsize/2; i < d_fftsize; ++i)
+        fftPoints[i] = static_cast<float>(std::norm(fftOut[i - d_fftsize/2]));
 
     return 0;
 }
@@ -397,6 +410,8 @@ void rx_fft_f::apply_window(unsigned int size)
 /*! \brief Set new FFT size. */
 void rx_fft_f::set_fft_size(unsigned int fftsize)
 {
+    fftsize = clamp_audio_fft_size(fftsize);
+
     if (fftsize != d_fftsize)
     {
         d_fftsize = fftsize;

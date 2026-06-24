@@ -32,7 +32,6 @@
 #if GNURADIO_VERSION >= 0x031000
 #include <gnuradio/buffer_reader.h>
 #endif
-#include <chrono>
 
 
 #define MAX_FFT_SIZE (1024 * 1024 * 4)
@@ -69,10 +68,10 @@ rx_fft_c_sptr make_rx_fft_c(unsigned int fftsize=4096,
  *
  * This block is used to compute the FFT of the received spectrum.
  *
- * The samples are collected in a circular buffer with size FFT_SIZE.
- * When the GUI asks for a new set of FFT data via get_fft_data() an FFT
- * will be performed on the data stored in the circular buffer - assuming
- * of course that the buffer contains at least fftsize samples.
+ * Incoming samples are collected continuously in a circular buffer. When the
+ * GUI asks for FFT data, the newest complete FFT window is transformed. If no
+ * new samples have arrived since the previous request, no duplicate transform
+ * is produced.
  *
  * \note Uses code from qtgui_sink_c
  */
@@ -121,7 +120,6 @@ private:
 
     gr::buffer_sptr d_writer;
     gr::buffer_reader_sptr d_reader;
-    std::chrono::time_point<std::chrono::steady_clock> d_lasttime;
 
     void apply_window(unsigned int size);
     void update_window();
@@ -148,10 +146,10 @@ rx_fft_f_sptr make_rx_fft_f(unsigned int fftsize=1024,
  * This block is used to compute the FFT of the audio spectrum or anything
  * else where real FFT is useful.
  *
- * The samples are collected in a circular buffer with size FFT_SIZE.
- * When the GUI asks for a new set of FFT data using get_fft_data() an FFT
- * will be performed on the data stored in the circular buffer - assuming
- * that the buffer contains at least fftsize samples.
+ * Incoming samples are collected continuously in a circular buffer. When the
+ * GUI asks for FFT data, the newest complete FFT window is transformed. If no
+ * new samples have arrived since the previous request, no duplicate transform
+ * is produced.
  *
  * \note Uses code from qtgui_sink_f
  */
@@ -199,7 +197,6 @@ private:
 
     gr::buffer_sptr d_writer;
     gr::buffer_reader_sptr d_reader;
-    std::chrono::time_point<std::chrono::steady_clock> d_lasttime;
 
     void apply_window(unsigned int size);
     void update_window();
